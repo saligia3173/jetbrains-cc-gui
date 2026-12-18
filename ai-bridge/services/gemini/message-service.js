@@ -1601,7 +1601,7 @@ export async function sendMessage({
     // while the step is still ACTIVE instead of as one blob at DONE.
     const emittedThinkingByIdx = new Map();
     let emittedThinkingNorm = '';
-    let streamThinkingSnapshot = '';
+    const streamThinkingByStep = new Map();
     let lastThinkingPollStamp = '';
     let lastThinkingReadAt = 0;
     let cachedDbSnapshot = null;
@@ -1664,22 +1664,20 @@ export async function sendMessage({
       emitJsonStringMarker('[THINKING_DELTA]', text);
     };
 
-    // Stream `thinking_delta` is incremental. Stream `thinking` is a snapshot:
-    // emit only the suffix that was not already shown.
+    // Interleaved tools and agent responses can share the same thinking prefix.
+    const thinkingKey = step => `${step.step_type}:${step.step_index ?? ''}`;
     const emitStreamThinking = (step) => {
-      if (!showThinking || !step || typeof step !== 'object') return;
+      if (!showThinking || (!step.thinking_delta && !step.thinking)) return;
+      const key = thinkingKey(step);
+      const previous = streamThinkingByStep.get(key) ?? '';
       if (typeof step.thinking_delta === 'string' && step.thinking_delta) {
         emitThinking(step.thinking_delta);
-        streamThinkingSnapshot += step.thinking_delta;
+        streamThinkingByStep.set(key, previous + step.thinking_delta);
         return;
       }
       if (typeof step.thinking !== 'string' || !step.thinking) return;
-      const full = step.thinking;
-      const novel = streamThinkingSnapshot && full.startsWith(streamThinkingSnapshot)
-        ? full.slice(streamThinkingSnapshot.length)
-        : full;
-      streamThinkingSnapshot = full;
-      if (novel) emitThinking(novel);
+      emitThinking(thinkingSummaryDelta(previous, step.thinking));
+      streamThinkingByStep.set(key, step.thinking);
     };
 
     const summarizeStoredStep = (step, streamed) => {
@@ -1953,7 +1951,7 @@ export async function sendMessage({
           lastAgentStepText = '';
         }
         lastWatchedStepKey = '';
-        streamThinkingSnapshot = '';
+        streamThinkingByStep.clear();
         cachedDbSnapshot = null;
         lastThinkingPollStamp = '';
       }
@@ -2182,6 +2180,9 @@ export async function sendMessage({
           if (numericIdx !== null && step.step_type !== 'user_input'
             && numericIdx <= turnBoundary(currentDbSnapshot)) return;
 
+          // Emit thinking before the answer, but check tool completion before accepting tool deltas.
+          if (step.step_type !== 'tool') emitStreamThinking(step);
+
           if (step.step_type === 'agent_response') {
             const hasStepIndex = step.step_index !== undefined && step.step_index !== null;
             if (hasStepIndex && step.step_index !== lastAgentStepIndex) {
@@ -2200,15 +2201,20 @@ export async function sendMessage({
               stepUsage.settle(usageStepKey, numericIdx, currentDbSnapshot?.usageByIdx.get(numericIdx));
             }
           } else if (step.step_type === 'tool') {
-            lastAgentStepIndex = null;
-            lastAgentStepText = '';
             // Live-verified shapes (agy 1.1.24, fixtures/):
             //   ACTIVE: { step_index, state:"ACTIVE", step_type:"tool", tool_name, tool_info:{ name, parameters } }
             //   DONE:   ... tool_info:{ name, parameters, output: "<string>" }
             //   ERROR:  ... tool_info:{ name, parameters, error:{ type:"TOOL_ERROR", message } }
             const toolIndex = pairToolId(step.step_index, terminal);
+            const completed = emittedToolResultIds.has(toolIndex);
+            if (completed && step.state === 'ACTIVE') return;
+            // Late terminal frames may fill arguments without restarting thinking or the final answer.
+            if (!completed) {
+              lastAgentStepIndex = null;
+              lastAgentStepText = '';
+              emitStreamThinking(step);
+            }
             const previousTool = toolStates.get(toolIndex);
-            if (step.state === 'ACTIVE' && emittedToolResultIds.has(toolIndex)) return;
             const streamToolName = step.tool_name || step.tool_info?.name || previousTool?.streamToolName || '';
             // Terminal events may repeat only the path; keep arguments already
             // delivered by ACTIVE while allowing newer fields to replace them.
@@ -2285,8 +2291,9 @@ export async function sendMessage({
                 emitToolUseMessage({ id: toolIndex, name: toolName, input: resolvedToolParams });
               }
             }
-            if (terminal && !emittedToolResultIds.has(toolIndex)) {
+            if (terminal && !completed) {
               emittedToolResultIds.add(toolIndex);
+              if (showThinking && step.step_index != null) streamThinkingByStep.delete(thinkingKey(step));
               const { content, isError } = resolveTerminalToolResult(
                 step.state, step.tool_info, () => takeDenyNotice(toolIndex),
               );
@@ -2308,7 +2315,6 @@ export async function sendMessage({
           } else if (!KNOWN_STEP_TYPES.has(step.step_type)) {
             console.error(`[gemini] unknown step_update step_type: ${String(step.step_type)}`);
           }
-          emitStreamThinking(step);
         } else if (event.event === 'result') {
           // Re-entry guard: exactly one terminal branch per turn.
           if (hadResult || failureEmitted) return;
